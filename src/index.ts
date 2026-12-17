@@ -9,6 +9,7 @@ import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import type { AssembledSection, AssembleContext, PromptPresentation } from '@deepseek-ai/dsh-system-prompt'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import {
   CLEARED_GUIDANCE_SUMMARY,
   CLEARED_GUIDANCE_TEXT,
@@ -26,7 +27,7 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 export const name = '@dsh-plugin/dsh-agent-plan-entry'
-export const inject = ['tools', 'agentPresets', 'systemPrompt']
+export const inject = ['tools', 'agents', 'agentPresets', 'systemPrompt']
 
 /**
  * Message source kind used for every delivered snapshot and notice. Kept apart
@@ -92,7 +93,7 @@ function visibleSectionText(
   section: AssembledSection,
   variables: PromptPresentation['variables'],
 ): string {
-  return renderPrompt({ sections: [section], contexts: [], variables, tools: [] })
+  return renderPrompt({ sections: [section], contexts: [], variables, tools: [], systemUpdates: () => [] })
 }
 
 /**
@@ -298,9 +299,24 @@ export function apply(ctx: Context, config: Config): void {
   // constant in both phases, so relocating it would only add a second copy.
   const relocated = new Set(config.relocatedSections)
   ctx.effect(() => {
-    const disposeTool = ctx.tools.register(createEnterPlanModeTool(ctx), {
-      when: ({ agent }) => agent.session.header.origin !== 'subagent' && planModeFor(ctx, agent) !== undefined,
+    const enterTool = new AgentToolRegistry()
+    const disposeTool = enterTool.register(createEnterPlanModeTool(ctx))
+    const disposeInclude = ctx.tools.include(enterTool)
+    const offerEnter = (agent: Agent): void => {
+      const eligible = agent.session.header.origin !== 'subagent' && planModeFor(ctx, agent) !== undefined
+      enterTool.set(agent, eligible ? [ENTER_PLAN_MODE] : [])
+    }
+    const disposeCreated = ctx.on('agent/created', ({ agent }) => {
+      offerEnter(agent)
+      return undefined
     })
+    const disposePreset = ctx.on('session/event' as never, ((session: Agent['session'], event: { readonly type?: unknown }) => {
+      if (event.type !== 'agent-preset/selected') return
+      const agent = ctx.agents.get(session.id)
+      if (agent !== undefined) offerEnter(agent)
+    }) as never)
+    for (const agent of ctx.agents.list()) offerEnter(agent)
+
     const disposePrompt = ctx.systemPrompt.section({
       name: PROMPT_SECTION,
       order: ctx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_SUFFIX') + 1,
@@ -320,6 +336,9 @@ export function apply(ctx: Context, config: Config): void {
 
     return () => {
       disposePrompt()
+      disposePreset()
+      disposeCreated()
+      disposeInclude()
       disposeTool()
     }
   }, 'agent-plan-entry: register plan entry tool and prompt section')
